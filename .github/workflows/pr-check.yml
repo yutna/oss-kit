@@ -12,6 +12,17 @@ name: pr-check
 # "script: |" block in this file.
 on:
   workflow_call:
+    inputs:
+      milestone-exempt-paths:
+        description: >-
+          Path prefixes, separated by spaces or new lines (for example
+          "site/"). A pull request whose every changed file, and every
+          renamed file's old path, is under one of them needs no milestone:
+          pr-check neither sets nor checks one. Title, assignee and kind
+          label are checked as usual.
+        type: string
+        required: false
+        default: ''
 
 permissions: {}
 
@@ -31,6 +42,8 @@ jobs:
     # agree.
     steps:
       - uses: actions/github-script@v9
+        env:
+          MILESTONE_EXEMPT_PATHS: ${{ inputs.milestone-exempt-paths }}
         with:
           retries: 3
           script: |
@@ -78,6 +91,28 @@ jobs:
             }
             const isBot = pr.user.type === 'Bot'
             const problems = []
+
+            // 0. Milestone exemption: a pull request that only touches the
+            //    caller's exempt paths (a docs site, say) is not part of a
+            //    release, so it gets no milestone and none is required. A
+            //    renamed file counts by both paths, so a move into an exempt
+            //    folder is not exempt. When the file list cannot be read, the
+            //    usual milestone rules apply.
+            const exemptPaths = String(process.env.MILESTONE_EXEMPT_PATHS || '')
+              .split(/\s+/).filter(Boolean).map((p) => (p.endsWith('/') ? p : `${p}/`))
+            let exempt = false
+            if (exemptPaths.length > 0) {
+              try {
+                const files = await github.paginate(github.rest.pulls.listFiles,
+                  { owner, repo, pull_number: number, per_page: 100 })
+                const inside = (name) => exemptPaths.some((p) => name.startsWith(p))
+                exempt = files.length > 0 &&
+                  files.every((f) => inside(f.filename) && (!f.previous_filename || inside(f.previous_filename)))
+              } catch (error) {
+                core.warning(`could not list the changed files (${error.message}); the milestone rules apply`)
+              }
+              if (exempt) core.info(`every changed file is under ${exemptPaths.join(', ')}: no milestone needed`)
+            }
 
             // 1. Assignee: the author, or the repository owner for bots. GitHub
             //    silently drops people it cannot assign (e.g. non-collaborators),
@@ -168,7 +203,7 @@ jobs:
             }
 
             let linked = []
-            if (!isOpenVersion(pr.milestone)) {
+            if (!exempt && !isOpenVersion(pr.milestone)) {
               linked = await linkedIssues()
               const target = linked.map((i) => i.milestone).filter(isOpenVersion).sort(bySemver)[0]
               if (target) {
@@ -219,7 +254,9 @@ jobs:
                 '; scope lower-case and optional; "!" marks a breaking change')
             }
             if (pr.assignees.length === 0) problems.push('no assignee: assign someone to this pull request')
-            if (!pr.milestone) {
+            if (exempt) {
+              // No milestone is set or required.
+            } else if (!pr.milestone) {
               const parked = linked.filter((i) => i.milestone && !isOpenVersion(i.milestone))
               if (parked.length > 0) {
                 for (const i of parked) {
@@ -236,7 +273,7 @@ jobs:
               problems.push(`milestone "${pr.milestone.title}" is closed (already released): move this pull request (and its issue) to an open version milestone`)
             }
             // A failed lookup matters only while the milestone is still not right.
-            if (lookupProblem && !isOpenVersion(pr.milestone)) problems.push(lookupProblem)
+            if (!exempt && lookupProblem && !isOpenVersion(pr.milestone)) problems.push(lookupProblem)
 
             if (problems.length > 0) {
               // The summary renders markdown; problems quote the PR title, which
@@ -247,6 +284,9 @@ jobs:
                 .write()
               // One line: GitHub shows only the first line of a failure annotation.
               core.setFailed(problems.join('; '))
+            } else if (exempt) {
+              await core.summary.addRaw('### pr-check passed\n\nTitle and assignee are in order; every changed file is under an exempt path, so no milestone is needed.\n').write()
+              core.info('pr-check passed (milestone exempt)')
             } else {
               const ms = pr.milestone.title
               await core.summary.addRaw(`### pr-check passed\n\nTitle, assignee and milestone ${ms} are in order.\n`).write()
