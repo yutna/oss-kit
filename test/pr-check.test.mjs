@@ -37,7 +37,7 @@ function milestone(number, title) {
 // sequence of GraphQL answers; the last one repeats.
 async function run({ pr, milestones = [], linked = [[]], unassignable = [], graphqlError = null,
   graphqlPartial = null, serverErrorOn = [], serverErrorApplies = true, tags = [], milestoneRace = false,
-  raceOnListAll = null, createError = null }) {
+  raceOnListAll = null, createError = null, exemptPaths = undefined, files = [], listFilesError = null }) {
   const state = structuredClone({ pr, milestones })
   state.pr.labels ??= []
   state.pr.assignees ??= []
@@ -60,6 +60,11 @@ async function run({ pr, milestones = [], linked = [[]], unassignable = [], grap
   const rest = {
     pulls: {
       get: async () => ({ data: structuredClone(state.pr) }),
+      listFiles: async () => {
+        calls.push(['listFiles'])
+        if (listFilesError) throw Object.assign(new Error('Server Error'), { status: listFilesError })
+        return { data: structuredClone(files) }
+      },
     },
     git: {
       listMatchingRefs: async ({ ref }) => ({
@@ -158,9 +163,18 @@ async function run({ pr, milestones = [], linked = [[]], unassignable = [], grap
   }
   const fastTimeout = (fn) => fn()
 
-  await new AsyncFunction('github', 'context', 'core', 'setTimeout', SCRIPT)(
-    github, context, core, fastTimeout,
-  )
+  // The workflow passes the input to the script as an environment variable.
+  const saved = process.env.MILESTONE_EXEMPT_PATHS
+  if (exemptPaths === undefined) delete process.env.MILESTONE_EXEMPT_PATHS
+  else process.env.MILESTONE_EXEMPT_PATHS = exemptPaths
+  try {
+    await new AsyncFunction('github', 'context', 'core', 'setTimeout', SCRIPT)(
+      github, context, core, fastTimeout,
+    )
+  } finally {
+    if (saved === undefined) delete process.env.MILESTONE_EXEMPT_PATHS
+    else process.env.MILESTONE_EXEMPT_PATHS = saved
+  }
   return {
     pr: state.pr,
     calls,
@@ -604,5 +618,124 @@ test('a server error while creating the milestone falls back to it once it exist
     createError: 502,
   })
   assert.equal(r.pr.milestone?.title, 'v0.1.1')
+  assert.equal(r.failed, false, r.message)
+})
+
+// --- milestone-exempt-paths ---------------------------------------------------
+
+const file = (filename, previous_filename) => (previous_filename ? { filename, previous_filename } : { filename })
+
+test('a pull request that only touches an exempt path needs no milestone', async () => {
+  const r = await run({
+    pr: good({ milestone: null, title: 'docs(site): add the quickstart page', body: 'Closes #40' }),
+    milestones: [V010, BACKLOG],
+    linked: [[issue(40, BACKLOG)]],
+    exemptPaths: 'site/',
+    files: [file('site/src/pages/index.astro'), file('site/package.json')],
+  })
+  assert.equal(r.failed, false, r.message)
+  assert.equal(r.pr.milestone, null)
+  assert.equal(r.graphqlCalls, 0)
+  assert.ok(!r.calls.some(([name]) => name === 'setMilestone'))
+  assert.match(r.summary, /no milestone is needed/)
+  assert.deepEqual(r.labels, ['documentation'])
+})
+
+test('one file outside the exempt paths keeps the milestone rule', async () => {
+  const r = await run({
+    pr: good({ milestone: null, title: 'docs(site): add the quickstart page' }),
+    milestones: [V010],
+    exemptPaths: 'site/',
+    files: [file('site/src/pages/index.astro'), file('.github/workflows/pages.yml')],
+  })
+  assert.equal(r.failed, true)
+  assert.match(r.message, /no milestone/)
+})
+
+test('without the input the file list is never read', async () => {
+  const r = await run({
+    pr: good({ milestone: null }),
+    milestones: [V010],
+    files: [file('site/index.html')],
+  })
+  assert.equal(r.failed, true)
+  assert.match(r.message, /no milestone/)
+  assert.ok(!r.calls.some(([name]) => name === 'listFiles'))
+})
+
+test('a file moved into an exempt path is not exempt', async () => {
+  const r = await run({
+    pr: good({ milestone: null, title: 'chore: move the guide' }),
+    milestones: [V010],
+    exemptPaths: 'site/',
+    files: [file('site/guide.md', 'docs/guide.md')],
+  })
+  assert.equal(r.failed, true)
+  assert.match(r.message, /no milestone/)
+})
+
+test('a prefix without a slash matches only that folder', async () => {
+  const r = await run({
+    pr: good({ milestone: null }),
+    milestones: [V010],
+    exemptPaths: 'site',
+    files: [file('site-old/index.html')],
+  })
+  assert.equal(r.failed, true)
+  assert.match(r.message, /no milestone/)
+})
+
+test('several prefixes, separated by spaces or new lines, are each exempt', async () => {
+  const r = await run({
+    pr: good({ milestone: null }),
+    milestones: [V010],
+    exemptPaths: 'site/\n  brand/',
+    files: [file('site/index.html'), file('brand/logo.svg')],
+  })
+  assert.equal(r.failed, false, r.message)
+})
+
+test('a bot pull request on exempt paths gets no milestone and none is created', async () => {
+  const r = await run({
+    pr: good({ milestone: null, title: 'chore(deps): bump astro', user: { login: 'renovate[bot]', type: 'Bot' } }),
+    milestones: [],
+    tags: ['v0.1.0'],
+    exemptPaths: 'site/',
+    files: [file('site/package.json'), file('site/package-lock.json')],
+  })
+  assert.equal(r.failed, false, r.message)
+  assert.ok(!r.calls.some(([name]) => name === 'createMilestone' || name === 'setMilestone'))
+})
+
+test('an empty file list is not exempt', async () => {
+  const r = await run({
+    pr: good({ milestone: null }),
+    milestones: [V010],
+    exemptPaths: 'site/',
+    files: [],
+  })
+  assert.equal(r.failed, true)
+  assert.match(r.message, /no milestone/)
+})
+
+test('a file list that cannot be read falls back to the milestone rules', async () => {
+  const r = await run({
+    pr: good({ milestone: null }),
+    milestones: [V010],
+    exemptPaths: 'site/',
+    listFilesError: 500,
+    files: [file('site/index.html')],
+  })
+  assert.equal(r.failed, true)
+  assert.match(r.message, /no milestone/)
+})
+
+test('an exempt pull request in a closed milestone still passes', async () => {
+  const r = await run({
+    pr: good({ milestone: { number: 9, title: 'v0.0.9', state: 'closed' } }),
+    milestones: [V010],
+    exemptPaths: 'site/',
+    files: [file('site/index.html')],
+  })
   assert.equal(r.failed, false, r.message)
 })

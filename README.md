@@ -80,7 +80,11 @@ jobs:
   milestone when none is open), sets the kind
   label from the title, then fails unless the title is Conventional Commits,
   there is an assignee and the milestone is `vX.Y.Z`. Required check:
-  `pr-check / check`.
+  `pr-check / check`. Optional `milestone-exempt-paths` input (path prefixes,
+  for example `site/`): a pull request whose every changed file, and every
+  renamed file's old path, is under one of them needs no milestone, and
+  pr-check neither sets nor checks one. Pass it with
+  `with: { milestone-exempt-paths: site/ }` on the `pr-check` job.
 - **issue-check** assigns the owner to new issues without an assignee.
 - **release** runs when a milestone closes: `vX.Y.Z` at 100 % becomes a GitHub
   Release with generated notes; open items reopen the milestone; other
